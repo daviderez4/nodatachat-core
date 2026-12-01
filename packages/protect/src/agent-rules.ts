@@ -55,9 +55,9 @@ export const SECRET_VAR = /(?:TOKEN|SECRET|PASSW(?:OR)?D|API_?KEY|PRIVATE_?KEY|A
 export const SECRETS_CLI = "the vault's secrets, outside nodata_run's per-command approval";
 /** Any JS launcher anywhere in the segment, with a vault subcommand after it (the common spellings, not every one). */
 const LAUNCHER_THEN_SECRETS =
-  /(?:^|[^\w.@-])(?:npx|pnpx|bunx|npm|pnpm|yarn|bun|node|nodejs|deno|nodata-mcp)(?:\.cmd|\.exe|\.ps1|\.js)?(?![\w-])[\s\S]*?(?<![\w-])secrets-(?:run|login|set|import|share)(?![\w-])/i;
+  /(?:^|[^\w.@-])(?:npx|pnpx|bunx|npm|pnpm|yarn|bun|node|nodejs|deno|nodata-mcp)(?:\.cmd|\.exe|\.ps1|\.js)?(?![\w-])[\s\S]*?(?<![\w-])secrets-(?:run|login|set|import|share|connector)(?![\w-])/i;
 
-/** True when one command segment launches NoData's vault CLI (secrets-run / -login / -set / -import / -share). */
+/** True when one command segment launches NoData's vault CLI (secrets-run / -login / -set / -import / -share / -connector). */
 export function launchesSecretsCli(seg: string): boolean {
   return LAUNCHER_THEN_SECRETS.test(seg);
 }
@@ -83,6 +83,37 @@ export const PRINTS: ReadonlyArray<readonly [RegExp, string]> = [
 const ECHO = /^(?:echo|printf|print|write-output|write-host|say)\b/i;
 /** A command that shows a file's content (the file itself, or a script that opens it). */
 export const READS = /^(?:cat|type|get-content|gc|more|less|head|tail|bat|nl|strings|xxd|od|hexdump|grep|egrep|rg|select-string|sls|awk|sed|jq|yq|python\d*|py|node|ruby|perl)\b/i;
+/**
+ * A command that lists running programs WITH their command lines, which carry
+ * whatever keys those programs were started with (`--access-token …`). Field
+ * report 2026-11-29: a process listing printed two Supabase access tokens from
+ * MCP servers' command lines. Judged on the whole command, because the part
+ * that asks for the command line is often a later pipe stage
+ * (`Get-CimInstance Win32_Process | Select-Object CommandLine`). A listing of
+ * names alone (`ps`, `Get-Process`, `tasklist`) shows no command line and passes.
+ */
+export const COMMAND_LINES = "other programs' command lines (they can carry keys)";
+export function showsCommandLines(command: string): boolean {
+  const c = command.replace(/\s+/g, " ");
+  // Windows: WMI/CIM process objects carry CommandLine; shown when asked for, or when every property is.
+  if (
+    /\b(?:get-ciminstance|gcim|get-wmiobject|gwmi)\b[^|;\n]*\bwin32_process\b/i.test(c) &&
+    /\bcommandline\b|\bformat-list\b|(?:^|[|;]\s*)fl\b|\bconvertto-(?:json|csv)\b|\bexport-csv\b|\bselect(?:-object)?\s+(?:-property\s+)?\*/i.test(c)
+  ) return true;
+  // wmic process: every column by default; with `get`, only when commandline is one of them.
+  if (/\bwmic\b[^|;\n]*\bprocess\b/i.test(c) && (!/\bget\b/i.test(c) || /\bcommandline\b/i.test(c))) return true;
+  // PowerShell 7's Get-Process has a CommandLine property.
+  if (/\b(?:get-process|gps)\b/i.test(c) && /\bcommandline\b/i.test(c)) return true;
+  // Unix ps only when it asks for the arguments column by name. `ps aux` / `ps -ef`
+  // show them too, but they are everyday diagnostics, and holding them was the
+  // complaint of a user on 2026-11-09 ("the gate blocks harmless commands like ps");
+  // a key they print is blanked from the output after the call (blankSecrets).
+  if (/(?:^|[|;&]\s*)ps\s+[^|;\n]*-[a-zA-Z]*o\s*\S*\b(?:args|cmd|command)\b/.test(c)) return true;
+  // A process's own command line or environment.
+  if (/\/proc\/[^\s/]+\/(?:cmdline|environ)\b/.test(c)) return true;
+  return false;
+}
+
 const VAR_REF = /\$\{?env:([A-Za-z_][\w]*)|\$\{?([A-Za-z_][\w]*)|%([A-Za-z_][\w]*)%|GetEnvironmentVariable\(\s*['"]([^'"]+)['"]/g;
 
 /**
@@ -95,6 +126,7 @@ export function credentialPrintIn(tool: string, input: Record<string, unknown>, 
     return `a saved login (${absPath.replace(/\\/g, "/").split("/").pop()})`;
   }
   if ((tool !== "Bash" && tool !== "PowerShell") || typeof input.command !== "string") return null;
+  if (showsCommandLines(input.command)) return COMMAND_LINES;
   // Split on chaining, keeping the operator: a value piped INTO a command
   // (`echo $GH_TOKEN | gh auth login --with-token`) is handed over, not shown.
   const parts = input.command.split(/(\|\||&&|[;|\n])/);

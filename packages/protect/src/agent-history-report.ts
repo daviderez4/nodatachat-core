@@ -9,11 +9,16 @@ import { MEASURED_CSS, measuredHtml, measuredLines, type Measured } from "./meas
 
 export type Lang = "en" | "he";
 
-const LABEL: Record<Category, { en: string; he: string }> = {
-  secret_file: { en: "Credential files (.env, keys, tokens)", he: "קובצי סודות (מפתחות, אסימונים, קובצי env)" },
+// The Hebrew labels hold no Latin letters and end on a Hebrew letter, never on a bracket.
+// A label that ended in "env)" let a right-to-left renderer (a terminal, an agent's
+// own table drawn from this output) join the Latin word and the bracket to the
+// numbers beside it and print them in reverse: 1 · 47 · 67 read as 67 · 47 · 1.
+// Held by __tests__/agent-labels-read-right-to-left.test.ts.
+export const LABEL: Record<Category, { en: string; he: string }> = {
+  secret_file: { en: "Credential files (.env, keys, tokens)", he: "קובצי סודות: מפתחות, אסימונים וקובצי סביבה" },
   credential_command: { en: "Commands that print a credential", he: "פקודות שמדפיסות פרטי גישה" },
   secret_search: { en: "Searches for passwords and keys", he: "חיפושים של סיסמאות ומפתחות" },
-  data_file: { en: "Data files (tables, databases, dumps)", he: "קובצי נתונים (טבלאות, מסדי נתונים, גיבויים)" },
+  data_file: { en: "Data files (tables, databases, dumps)", he: "קובצי נתונים: טבלאות, מסדי נתונים וגיבויים" },
   outbound_data: { en: "Commands that send data out", he: "פקודות ששולחות מידע החוצה" },
 };
 
