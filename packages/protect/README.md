@@ -122,6 +122,14 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### Listing other programs' command lines prints credentials (3.12.0)
+
+`agent-rules` (`showsCommandLines`) counts a command that lists running programs with their command lines
+(`Win32_Process` with `CommandLine`, `wmic process`, `Get-Process ... CommandLine`, `ps -o args`,
+`/proc/<pid>/cmdline|environ`) as printing a credential: a program's command line carries the keys it was started with.
+`ps aux` and `ps -ef` are not counted.
+`secrets-connector` (moving an MCP connector's key from the host's config into the vault) is held like the other vault commands.
+
 ## What did your AI agent touch? (agent-check, 3.6.0)
 
 One command checks your AI coding agent instead of NoData, from the history the
