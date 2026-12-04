@@ -122,6 +122,12 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### NoData's chain key is now category 5 (3.15.0)
+
+`NODATA-KEYS.json` pins `nd-chain-2026-12-04-f3b4`, born at ML-DSA-87 (NIST category 5), which signs every receipt
+from 2026-12-04T04:08:14.567Z. The previous key `nd-chain-2026-05-03-bc58` (ML-DSA-65) is retired at
+2026-12-04T04:37:04.695942Z: its receipts stay valid, and nothing it signs after that is accepted.
+
 ### Receipts at NIST category 5 verify (3.14.0)
 
 `verify-pack` and `verify-released` read the post-quantum level from the key: a 1952-byte key is ML-DSA-65
