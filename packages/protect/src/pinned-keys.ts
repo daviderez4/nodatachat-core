@@ -15,11 +15,24 @@ export interface ChainKey {
   kid: string;
   ed25519_pubkey_hex: string;
   ml_dsa65_pubkey_hex?: string | null;
+  /** The key's ML-DSA half at any level (ML-DSA-65 or ML-DSA-87, 2026-12-03); newer keys use this name. */
+  ml_dsa_pubkey_hex?: string | null;
   created_at?: string | null;
   retired_at?: string | null;
   /** When this key began signing receipts in their signing contexts (set on
    *  NoData's server). A context-free receipt it signed after this (plus grace) fails. */
   receipt_context_since?: string | null;
+  /** When this key began signing every receipt chain with ML-DSA-65 (set on
+   *  NoData's server). A receipt it signed after this (plus grace) without the
+   *  ML-DSA-65 half fails. */
+  ml_dsa_since?: string | null;
+}
+
+/** The per-key ML-DSA eras a keys file pins, keyed by Ed25519 pubkey hex. */
+export function mlDsaEras(keys: PinnedKeys): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const k of keys.chain_keys) if (k.ml_dsa_since) out[k.ed25519_pubkey_hex.toLowerCase()] = k.ml_dsa_since;
+  return out;
 }
 
 /** The per-key context eras a keys file pins, keyed by Ed25519 pubkey hex. */
@@ -65,7 +78,9 @@ export function checkOrigin(pack: EvidencePack, keys: PinnedKeys, label = "NoDat
   const inner = pack?.nodata_evidence_pack;
   if (!inner) return { name, passed: false, detail: "Missing nodata_evidence_pack key" };
   const chainEd = new Map(keys.chain_keys.map((k) => [lc(k.ed25519_pubkey_hex), k.kid]));
-  const chainPq = new Map(keys.chain_keys.filter((k) => k.ml_dsa65_pubkey_hex).map((k) => [lc(k.ml_dsa65_pubkey_hex), k.kid]));
+  const chainPq = new Map(
+    keys.chain_keys.filter((k) => k.ml_dsa_pubkey_hex ?? k.ml_dsa65_pubkey_hex).map((k) => [lc(k.ml_dsa_pubkey_hex ?? k.ml_dsa65_pubkey_hex), k.kid]),
+  );
   const envelope = new Map(keys.pack_envelope_signers.map((k) => [lc(k.ed25519_pubkey_hex), k.kid]));
   if (chainEd.size === 0 && envelope.size === 0) {
     return { name, passed: false, detail: "This keys file pins no keys, so the signer cannot be checked." };
@@ -75,7 +90,7 @@ export function checkOrigin(pack: EvidencePack, keys: PinnedKeys, label = "NoDat
   if (inner.nodata_signature && inner.signing_pubkey_hex) used.push({ role: "envelope", key: lc(inner.signing_pubkey_hex), pinned: envelope });
   for (const r of inner.receipts ?? []) {
     if (r.signature_hex && r.signing_pubkey_hex) used.push({ role: "receipt Ed25519", key: lc(r.signing_pubkey_hex), pinned: chainEd });
-    if (r.pq_signature_hex && r.pq_pubkey_hex) used.push({ role: "receipt ML-DSA-65", key: lc(r.pq_pubkey_hex), pinned: chainPq });
+    if (r.pq_signature_hex && r.pq_pubkey_hex) used.push({ role: "receipt ML-DSA", key: lc(r.pq_pubkey_hex), pinned: chainPq });
   }
   for (const s of inner.epoch_seals ?? []) {
     if (s.signed_root_hex && s.signing_pubkey_hex) used.push({ role: "seal root", key: lc(s.signing_pubkey_hex), pinned: chainEd });

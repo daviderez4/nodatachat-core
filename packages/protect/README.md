@@ -122,6 +122,27 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### Receipts at NIST category 5 verify (3.14.0)
+
+`verify-pack` and `verify-released` read the post-quantum level from the key: a 1952-byte key is ML-DSA-65
+(category 3), a 2592-byte key is ML-DSA-87 (category 5). A receipt whose `sig_suite` names another level than its
+key fails. A key pinned in `NODATA-KEYS.json` may carry `ml_dsa_pubkey_hex` (either level) or the older
+`ml_dsa65_pubkey_hex`. Every receipt already issued at ML-DSA-65 verifies as before.
+
+### A stripped post-quantum signature fails (3.14.0)
+
+`verify-pack` requires the ML-DSA-65 half of a decision or operator receipt signed in its key's post-quantum era:
+from the key's `ml_dsa_since` (pinned in `NODATA-KEYS.json`) plus 15 minutes, and at the latest from
+2026-09-07T08:00:29.322Z, when every NoData chain signs both halves. Such a receipt without its ML-DSA-65 half
+was stripped and fails, so a forger must break both Ed25519 and ML-DSA-65. Receipts from before that era stay
+valid as classical-only history ([`EVIDENCE-PACK-FORMAT.md`](EVIDENCE-PACK-FORMAT.md), check 4).
+
+### A connection string with a placeholder password is not a credential (3.13.0)
+
+`agent-rules` reads a PostgreSQL, MongoDB or Redis connection string as a credential only when it carries
+`user:password@` with a real password: a placeholder (`changeme`, `<password>`, `${DB_PASS}`, …) or no password
+at all is not one. The patterns are the scanner's (`folder-scan/deep-detectors.ts`), exactly.
+
 ### Listing other programs' command lines prints credentials (3.12.0)
 
 `agent-rules` (`showsCommandLines`) counts a command that lists running programs with their command lines
