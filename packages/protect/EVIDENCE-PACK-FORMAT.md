@@ -107,8 +107,13 @@ It never parses to a date type, because that would drop microseconds.
    signed) is *skipped*, not failed. A pack in which no receipt is signed does
    **not** pass: it proves nothing without NoData.
 4. **Receipt ML-DSA-65:** the quantum-resistant signature over the same bytes.
-   Absent is skipped. A receipt whose `sig_suite` claims ML-DSA but which carries
-   no PQ signature fails.
+   Absent is skipped only before the post-quantum era: before the signing key's
+   `ml_dsa_since` (as published in `NODATA-KEYS.json`) plus 15 minutes, and before
+   2026-09-07T08:00:29.322Z, from when every NoData chain signs both halves. A
+   decision or operator receipt signed later with no ML-DSA-65 half was stripped,
+   and fails: the Ed25519 half alone does not stand against a quantum forger.
+   A receipt whose `sig_suite` claims ML-DSA but which carries no PQ signature
+   fails.
 5. **Chain coherence:** where the pack holds the receipt at `chain_index − 1`,
    `prev_receipt_id` must name it. Gaps are reported; they are expected when the
    export covers only part of the chain. Two signed receipts naming the same

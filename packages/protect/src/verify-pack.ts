@@ -11,7 +11,25 @@
 //   npx @nodatachat/protect@3 verify-pack pack.json
 
 import { createHash, webcrypto } from "node:crypto";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+
+/**
+ * Verify an ML-DSA signature at the KEY's level (FIPS 204): a 1952-byte key is
+ * ML-DSA-65 (NoData keys made before 2026-12-03), a 2592-byte key is ML-DSA-87
+ * (category 5, after). A sig_suite naming a level must agree with the key, so a
+ * receipt cannot pick a weaker level than its key's. False on anything malformed.
+ */
+export function mlDsaVerifyByKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, suite?: string | null): boolean {
+  try {
+    const alg = publicKey.length === 1952 ? "ML-DSA-65" : publicKey.length === 2592 ? "ML-DSA-87" : null;
+    if (!alg) return false;
+    const named = /\bML-DSA-(65|87)\b/.exec(suite ?? "");
+    if (named && `ML-DSA-${named[1]}` !== alg) return false;
+    return alg === "ML-DSA-65" ? ml_dsa65.verify(signature, message, publicKey) : ml_dsa87.verify(signature, message, publicKey);
+  } catch {
+    return false;
+  }
+}
 
 export interface Receipt {
   id: string;
@@ -114,6 +132,27 @@ export const RECEIPT_CONTEXT_GRACE_MS = 15 * 60 * 1000;
 /** Backstop when no era is pinned for the key: a context-free receipt dated
  *  after this fails regardless (fail closed). Same as the server's. */
 export const RECEIPT_CONTEXT_BACKSTOP = "2026-12-01T00:00:00Z";
+
+/** The ML-DSA-65 era. A receipt signed at or after its key's pinned ml_dsa_since
+ *  (plus this grace), or after the backstop, must carry the ML-DSA-65 half:
+ *  without it, a forger who can make an Ed25519 signature simply drops the
+ *  quantum-resistant half. Same values as the server (parity-tested). */
+export const PQ_SIGNATURE_GRACE_MS = 15 * 60 * 1000;
+/** Measured: from this moment every NoData receipt chain signs both halves. */
+export const PQ_SIGNATURE_BACKSTOP = "2026-09-07T08:00:29.322Z";
+
+/** True when a receipt signed at `createdAt` may lack the ML-DSA-65 half. */
+export function pqHalfOptional(createdAt: string, mlDsaSince: string | null | undefined): boolean {
+  const t = Date.parse(canonicalChainTime(createdAt));
+  if (!Number.isFinite(t)) return false;
+  const backstop = Date.parse(PQ_SIGNATURE_BACKSTOP);
+  const era = mlDsaSince ? Date.parse(mlDsaSince) + PQ_SIGNATURE_GRACE_MS : Number.POSITIVE_INFINITY;
+  return t < Math.min(backstop, Number.isFinite(era) ? era : backstop);
+}
+
+/** Chains whose every receipt has been signed with both halves since the
+ *  backstop (measured). The Protect chain is not on it yet: not measured. */
+const PQ_ERA_CHAINS = new Set(["decision", "operator"]);
 
 // Each receipt chain signs in exactly one context. A pack that declares its
 // chain (receipt_chain, under the envelope signature) accepts that context only;
@@ -272,6 +311,9 @@ export interface VerifyOptions {
   /** Per signing key (Ed25519 pubkey hex, lowercase): when it began signing in
    *  receipt contexts. From the PINNED keys file, never from the pack. */
   contextSince?: Record<string, string>;
+  /** Per signing key (Ed25519 pubkey hex, lowercase): when it began signing
+   *  with ML-DSA-65. From the PINNED keys file, never from the pack. */
+  mlDsaSince?: Record<string, string>;
 }
 
 export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): Promise<CheckResult[]> {
@@ -433,13 +475,25 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
   }
 
   // 4. Per-receipt ML-DSA-65, the quantum-resistant half, over the same bytes.
-  //    Absent is skipped; present-and-wrong fails; a receipt that claims a
-  //    hybrid sig_suite but carries no PQ signature is reported as the claim
-  //    the bytes do not support.
+  //    Absent is skipped only before the signing key's ML-DSA era (pinned
+  //    ml_dsa_since, or the backstop): after it, an absent half was stripped and
+  //    fails. Present-and-wrong fails; a receipt that claims a hybrid sig_suite
+  //    but carries no PQ signature is reported as the claim the bytes do not
+  //    support. Whose ML-DSA key it is, is the Signer check's job (pinned keys).
   {
     const pqReceipts = receipts.filter((r) => r.pq_signature_hex && r.pq_pubkey_hex);
     const claimsHybrid = receipts.filter((r) => (r.sig_suite ?? "").toUpperCase().includes("ML-DSA") && !r.pq_signature_hex).length;
-    if (pqReceipts.length > 0 || claimsHybrid > 0) {
+    const chain = inner.receipt_chain ?? null;
+    const pqEraApplies = chain === null || PQ_ERA_CHAINS.has(chain);
+    const stripped = pqEraApplies
+      ? receipts.filter(
+          (r) =>
+            r.signature_hex &&
+            !(r.pq_signature_hex && r.pq_pubkey_hex) &&
+            !pqHalfOptional(r.created_at, (opts.mlDsaSince ?? {})[(r.signing_pubkey_hex ?? "").toLowerCase()]),
+        )
+      : [];
+    if (pqReceipts.length > 0 || claimsHybrid > 0 || stripped.length > 0) {
       let pqOk = 0;
       let pqBad = 0;
       const pqDetail: string[] = [];
@@ -447,7 +501,7 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
         try {
           const problem = contextProblem(r);
           if (problem) throw new Error(problem);
-          const ok = ml_dsa65.verify(hexToBytes(r.pq_signature_hex as string), utf8(receiptSignedInput(r)), hexToBytes(r.pq_pubkey_hex as string));
+          const ok = mlDsaVerifyByKey(hexToBytes(r.pq_pubkey_hex as string), utf8(receiptSignedInput(r)), hexToBytes(r.pq_signature_hex as string), r.sig_suite ?? null);
           if (ok) pqOk++;
           else {
             pqBad++;
@@ -460,9 +514,11 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
       }
       checks.push({
         name: `ML-DSA-65 signature, quantum-resistant half (${pqReceipts.length} of ${receipts.length} receipts)`,
-        passed: pqBad === 0 && claimsHybrid === 0,
+        passed: pqBad === 0 && claimsHybrid === 0 && stripped.length === 0,
         detail:
-          pqBad === 0 && claimsHybrid === 0
+          stripped.length > 0
+            ? `${stripped.length} receipt(s) signed in their key's ML-DSA-65 era carry no ML-DSA-65 half. The quantum-resistant half was removed: the Ed25519 half alone does not prove them.`
+            : pqBad === 0 && claimsHybrid === 0
             ? `All ${pqOk} ML-DSA-65 signatures verify.`
             : claimsHybrid > 0 && pqBad === 0
               ? `${claimsHybrid} receipt(s) declare a hybrid sig_suite but carry no pq_signature_hex. The label claims more than the bytes deliver.`
@@ -472,6 +528,7 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
           algorithm: "ML-DSA-65 (FIPS 204), @noble/post-quantum",
           receipts_without_pq: String(receipts.length - pqReceipts.length),
           ...(claimsHybrid ? { suite_claimed_without_signature: String(claimsHybrid) } : {}),
+          ...(stripped.length ? { stripped_in_pq_era: stripped.slice(0, 3).map((r) => `${r.id} @ ${r.created_at}`).join(" · ") } : {}),
           ...(pqDetail.length ? { failures: pqDetail.join(" · ") } : {}),
         },
       });
@@ -740,6 +797,8 @@ export interface ReleaseExpectation {
 export interface PinnedChainKey {
   ed25519_pubkey_hex: string;
   ml_dsa65_pubkey_hex?: string | null;
+  /** A key's ML-DSA half at any level (65 or 87); newer entries use this name. */
+  ml_dsa_pubkey_hex?: string | null;
   retired_at?: string | null;
 }
 
@@ -768,9 +827,10 @@ export async function verifyReleaseReceipt(r: unknown, expect: ReleaseExpectatio
     const signed = utf8(receiptSignedInput({ event_hash: x.event_hash, prev_receipt_id: x.prev_receipt_id ?? null, created_at: x.created_at, sig_suite: x.sig_suite, scope_ref: x.scope_ref }));
     if (!(await ed25519Verify(key.ed25519_pubkey_hex, x.signature_hex, signed))) return no("the release receipt's signature does not verify");
     // A pinned post-quantum half is demanded too, against the PINNED key, never the one the receipt carries.
-    if (key.ml_dsa65_pubkey_hex) {
+    const pinnedPq = key.ml_dsa_pubkey_hex ?? key.ml_dsa65_pubkey_hex;
+    if (pinnedPq) {
       if (!x.pq_signature_hex) return no("the release receipt lacks its post-quantum signature");
-      if (!ml_dsa65.verify(hexToBytes(x.pq_signature_hex), signed, hexToBytes(key.ml_dsa65_pubkey_hex))) return no("the release receipt's post-quantum signature does not verify");
+      if (!mlDsaVerifyByKey(hexToBytes(pinnedPq), signed, hexToBytes(x.pq_signature_hex), x.sig_suite ?? null)) return no("the release receipt's post-quantum signature does not verify");
     }
     return { ok: true, receipt_id: x.id, chain_index: typeof x.chain_index === "number" ? x.chain_index : -1 };
   } catch (err) {
