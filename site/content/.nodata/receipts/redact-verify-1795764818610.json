@@ -1,0 +1,21 @@
+{
+  "action": "redact-verify",
+  "at": "2026-11-27T07:33:38.610Z",
+  "governed": "local",
+  "original": {
+    "path": "copy.json"
+  },
+  "clean": {
+    "path": "copy.clean.json"
+  },
+  "method": "every replaced value searched, as written and XML-escaped, in every part of the clean file; clean text re-scanned with the validated and the free-text detectors; both files fingerprinted",
+  "original_sha256": "0ab88674948d27f02850306fd40c0a412156ada4fc42a7d60e6ed05bc64c1ba5",
+  "clean_sha256": "3b4359393febd20c30b29774fc42ba5d641f80612849a63440edbad99b43ef20",
+  "values_checked": 2,
+  "values_too_short_to_check": 0,
+  "parts_searched": 1,
+  "values_found": 0,
+  "rescan_hits": 0,
+  "free_text_left": 0,
+  "ok": true
+}
