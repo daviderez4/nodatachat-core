@@ -62,3 +62,43 @@ bytes are then overwritten) and call 1 is `server`.
 
 `splitKeyWith(value, random)` in the reference implementation takes that
 randomness as a parameter; `splitKey` passes real randomness.
+
+## Long values (an additive extension of v1)
+
+A value longer than 1018 bytes (a service-account file, a PEM private key) does
+not fit in a half. It is sealed on your computer, and only its key is split:
+
+1. `cek` = 32 random bytes (the content key), `iv` = 12 random bytes.
+2. `tail` = `iv ‖ AES-256-GCM(cek, iv, value, AAD = "nodata.split-key.v1.long")`
+   (the ciphertext followed by its 16-byte tag). `len(value) ≤ 4096`.
+3. The split above runs on `cek` instead of the value, with one difference: the
+   length field is `0x8000 | 32` (the high bit marks a long value).
+4. NoData stores `server`, as before. Your computer keeps `client` **and `tail`**,
+   and `tail` goes wherever `client` goes: the copy of your half sealed to your
+   team's computers and to your organisation's key carries `client ‖ tail`. So a
+   long value is backed up, shared and recovered exactly like a short one.
+
+Join: `padded = client XOR server`; when the high bit of `padded[0]` is set, the
+length field must equal `0x8000 | 32` and the check must match `cek = padded[6..38]`;
+then `value` = the GCM opening of `tail` under `cek`. A tag that fails means the
+tail does not belong to these halves, and the value is refused.
+
+What it keeps: NoData's half is still drawn independently of everything (call 3
+below), so it says nothing about the content key, and without the content key
+the tail says nothing about the value beyond its length. What changes: the tail's
+length shows the value's length, which a short value's halves hide.
+
+An older client that meets a long value reads a length above 1018 and refuses the
+halves as not belonging together: it names the key it cannot join and never joins
+it into a wrong value.
+
+Vectors use the same randomness, with the calls in this order: 0 `cek`, 1 `iv`,
+2 the padding, 3 `server`.
+
+| seed | value | SHA-256(server) | SHA-256(client) | SHA-256(tail) |
+|---|---|---|---|---|
+| `nodata.split-key.v1.long\|vector-4` | `y` × 1019 (one past a short value) | `41d9c244b302076dc84dc763b2f262850df40eca64075c22e4d2cbaa15732f7a` | `2452f0a99578080c67ec999735dd5758b2ec55be6285fa6645ee420be293355a` | `814b79ca35cb06b8366d2fb020133d7911c1ce9e0626b4d008be3bb12500052f` |
+| `nodata.split-key.v1.long\|vector-5` | `z` × 4096 (the maximum) | `239562a14e122845e482766af1b3fcc3365afba9bcc68983ed2aad9569b5f760` | `e3be2c2e967266e48f8cbe8fef357f3bfeddf6fd8cae094abfbf88a4038da681` | `890e9990899d22f6d006ef5ed89a3ab75a180ddf51070b64f0a7fc299495ae22` |
+
+`splitLongKeyWith(value, random)` takes that randomness; `splitAnyKey` picks the
+short or long form with real randomness, and `joinAnyKey` joins either.

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkSealVectors } from "./check-seal-vectors";
-import { joinKey, splitKeyWith } from "./split-key";
+import { joinAnyKey, joinKey, splitKeyWith, splitLongKeyWith } from "./split-key";
 
 export interface SplitKeyVector {
   seed: string;
@@ -58,9 +58,29 @@ export function checkVectors(spec = readFileSync(SPEC_PATH, "utf8")): Array<Spli
   });
 }
 
+export interface LongVector extends SplitKeyVector { tail: string }
+
+/** The long-value vectors table (SPLIT-KEY-FORMAT.md, "Long values"). */
+export function parseLongVectors(spec: string): LongVector[] {
+  return [...spec.matchAll(/^\| `(nodata\.split-key\.v1\.long\\\|vector-\d)` \| (.+?) \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \|$/gm)].map((m) => {
+    const repeat = /^`(.)` × (\d+)/.exec(m[2]);
+    return { seed: m[1].replace("\\|", "|"), value: repeat ? repeat[1].repeat(Number(repeat[2])) : m[2].replace(/^`|`$/g, ""), server: m[3], client: m[4], tail: m[5] };
+  });
+}
+
+/** Each long vector → whether the halves and the tail hash as published and join back. */
+export function checkLongVectors(spec = readFileSync(SPEC_PATH, "utf8")): Array<LongVector & { ok: boolean }> {
+  const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+  return parseLongVectors(spec).map((v) => {
+    const { server, client, tail } = splitLongKeyWith(v.value, vectorRandom(v.seed));
+    const ok = sha(server) === v.server && sha(client) === v.client && sha(tail) === v.tail && joinAnyKey(client, server, tail) === v.value;
+    return { ...v, ok };
+  });
+}
+
 /** Print one line per vector and a verdict per spec; the exit code is 0 only when every spec passes. */
 export function runCheckVectors(out: (line: string) => void = (l) => process.stdout.write(`${l}\n`)): number {
-  const results = checkVectors();
+  const results = [...checkVectors(), ...checkLongVectors()];
   for (const r of results) out(`${r.ok ? "PASS" : "FAIL"}  ${r.seed}`);
   const pass = results.length > 0 && results.every((r) => r.ok);
   out(pass ? `PASS: the implementation matches SPLIT-KEY-FORMAT.md (${results.length} vectors)` : "FAIL: the implementation does not match SPLIT-KEY-FORMAT.md");
