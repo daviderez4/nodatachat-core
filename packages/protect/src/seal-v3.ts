@@ -255,7 +255,7 @@ export function inspectNdc(m: NdcManifest): { ok: boolean; facts: string[]; prob
   if (m.org_copy) {
     try {
       parseSealedDek(Buffer.from(m.org_copy.sealed_dek, "base64"));
-      facts.push(`organisation copy: the same file key, sealed to the organisation's master key ${m.org_copy.kid} (its 12 words). It opens with those words, without the device, the person or NoData.`);
+      facts.push(`organisation copy: the same file key, sealed to the organisation's master key ${m.org_copy.kid} (its 24 words). It opens with those words, without the device, the person or NoData.`);
     } catch (e) {
       problems.push(`org_copy: ${(e as Error).message}`);
     }

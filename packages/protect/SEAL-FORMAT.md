@@ -18,7 +18,7 @@ this page says, and not a quirk of one library.
 | Covered | Not covered here |
 |---|---|
 | A secret in a `.env`, sealed by `nodata` (the `aes256gcm:v3:` token) | Governed links (`/lock`) and lockbox containers: their own formats |
-| A file sealed by `nodata` or the NoData MCP (`<file>.ndc`), local or governed | How the organisation's 12 words become its master key (trust debt G2) |
+| A file sealed by `nodata` or the NoData MCP (`<file>.ndc`), local or governed | How the organisation's recovery words (24; 12 for an older phrase) become its master key (trust debt G2) |
 | The organisation's copy inside a `.ndc` (`org_copy`) | The split-key format: [`SPLIT-KEY-FORMAT.md`](SPLIT-KEY-FORMAT.md) |
 
 ## 1. The device key
@@ -90,7 +90,7 @@ A JSON object:
 | `governed` | *governed seal only*, instead of `sealed_dek`: `seal_id`, `principal`, `org_id`, `receipt_id`, `proof_ref`, `also_on`. NoData holds the sealed DEK and returns it to that device after a signed receipt, and never after a revoke. `also_on` lists the owner's other computers: each gets its own copy of the DEK, sealed to its own key |
 | `sha256` | SHA-256 of the original file's bytes, hex |
 | `sealed_at` | ISO-8601 time |
-| `org_copy` | *optional:* `{ kid, sealed_dek }`, the same DEK sealed (§2) to the organisation's master public key. The organisation opens the file with its 12 words, without the computer, the person or NoData |
+| `org_copy` | *optional:* `{ kid, sealed_dek }`, the same DEK sealed (§2) to the organisation's master public key. The organisation opens the file with its 24 words (or an older 12-word phrase), without the computer, the person or NoData |
 
 To open: open the sealed DEK with your key, decrypt the token, base64-decode
 the result, and check that its SHA-256 equals `sha256`.
@@ -138,7 +138,7 @@ way the RFC's own vectors do. In real use, `ikmE` is 32 fresh random bytes.
   HPKE here is RFC 9180's, not a look-alike.
 - `vector-1` is a `.env` value. `vector-2` is a local `.ndc` with an
   organisation copy. The organisation key here is derived like a device key
-  only to have an X25519 key to seal to. How the 12 words make the real one is
+  only to have an X25519 key to seal to. How the recovery words make the real one is
   G2.
 
 The check recomputes every expected field from the inputs, opens each sealed

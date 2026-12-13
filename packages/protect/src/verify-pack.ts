@@ -11,7 +11,25 @@
 //   npx @nodatachat/protect@3 verify-pack pack.json
 
 import { createHash, webcrypto } from "node:crypto";
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+
+/**
+ * Verify an ML-DSA signature at the KEY's level (FIPS 204): a 1952-byte key is
+ * ML-DSA-65 (NoData keys made before 2026-12-03), a 2592-byte key is ML-DSA-87
+ * (category 5, after). A sig_suite naming a level must agree with the key, so a
+ * receipt cannot pick a weaker level than its key's. False on anything malformed.
+ */
+export function mlDsaVerifyByKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, suite?: string | null): boolean {
+  try {
+    const alg = publicKey.length === 1952 ? "ML-DSA-65" : publicKey.length === 2592 ? "ML-DSA-87" : null;
+    if (!alg) return false;
+    const named = /\bML-DSA-(65|87)\b/.exec(suite ?? "");
+    if (named && `ML-DSA-${named[1]}` !== alg) return false;
+    return alg === "ML-DSA-65" ? ml_dsa65.verify(signature, message, publicKey) : ml_dsa87.verify(signature, message, publicKey);
+  } catch {
+    return false;
+  }
+}
 
 export interface Receipt {
   id: string;
@@ -114,6 +132,27 @@ export const RECEIPT_CONTEXT_GRACE_MS = 15 * 60 * 1000;
 /** Backstop when no era is pinned for the key: a context-free receipt dated
  *  after this fails regardless (fail closed). Same as the server's. */
 export const RECEIPT_CONTEXT_BACKSTOP = "2026-12-01T00:00:00Z";
+
+/** The ML-DSA-65 era. A receipt signed at or after its key's pinned ml_dsa_since
+ *  (plus this grace), or after the backstop, must carry the ML-DSA-65 half:
+ *  without it, a forger who can make an Ed25519 signature simply drops the
+ *  quantum-resistant half. Same values as the server (parity-tested). */
+export const PQ_SIGNATURE_GRACE_MS = 15 * 60 * 1000;
+/** Measured: from this moment every NoData receipt chain signs both halves. */
+export const PQ_SIGNATURE_BACKSTOP = "2026-09-07T08:00:29.322Z";
+
+/** True when a receipt signed at `createdAt` may lack the ML-DSA-65 half. */
+export function pqHalfOptional(createdAt: string, mlDsaSince: string | null | undefined): boolean {
+  const t = Date.parse(canonicalChainTime(createdAt));
+  if (!Number.isFinite(t)) return false;
+  const backstop = Date.parse(PQ_SIGNATURE_BACKSTOP);
+  const era = mlDsaSince ? Date.parse(mlDsaSince) + PQ_SIGNATURE_GRACE_MS : Number.POSITIVE_INFINITY;
+  return t < Math.min(backstop, Number.isFinite(era) ? era : backstop);
+}
+
+/** Chains whose every receipt has been signed with both halves since the
+ *  backstop (measured). The Protect chain is not on it yet: not measured. */
+const PQ_ERA_CHAINS = new Set(["decision", "operator"]);
 
 // Each receipt chain signs in exactly one context. A pack that declares its
 // chain (receipt_chain, under the envelope signature) accepts that context only;
@@ -272,6 +311,9 @@ export interface VerifyOptions {
   /** Per signing key (Ed25519 pubkey hex, lowercase): when it began signing in
    *  receipt contexts. From the PINNED keys file, never from the pack. */
   contextSince?: Record<string, string>;
+  /** Per signing key (Ed25519 pubkey hex, lowercase): when it began signing
+   *  with ML-DSA-65. From the PINNED keys file, never from the pack. */
+  mlDsaSince?: Record<string, string>;
 }
 
 export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): Promise<CheckResult[]> {
@@ -433,13 +475,25 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
   }
 
   // 4. Per-receipt ML-DSA-65, the quantum-resistant half, over the same bytes.
-  //    Absent is skipped; present-and-wrong fails; a receipt that claims a
-  //    hybrid sig_suite but carries no PQ signature is reported as the claim
-  //    the bytes do not support.
+  //    Absent is skipped only before the signing key's ML-DSA era (pinned
+  //    ml_dsa_since, or the backstop): after it, an absent half was stripped and
+  //    fails. Present-and-wrong fails; a receipt that claims a hybrid sig_suite
+  //    but carries no PQ signature is reported as the claim the bytes do not
+  //    support. Whose ML-DSA key it is, is the Signer check's job (pinned keys).
   {
     const pqReceipts = receipts.filter((r) => r.pq_signature_hex && r.pq_pubkey_hex);
     const claimsHybrid = receipts.filter((r) => (r.sig_suite ?? "").toUpperCase().includes("ML-DSA") && !r.pq_signature_hex).length;
-    if (pqReceipts.length > 0 || claimsHybrid > 0) {
+    const chain = inner.receipt_chain ?? null;
+    const pqEraApplies = chain === null || PQ_ERA_CHAINS.has(chain);
+    const stripped = pqEraApplies
+      ? receipts.filter(
+          (r) =>
+            r.signature_hex &&
+            !(r.pq_signature_hex && r.pq_pubkey_hex) &&
+            !pqHalfOptional(r.created_at, (opts.mlDsaSince ?? {})[(r.signing_pubkey_hex ?? "").toLowerCase()]),
+        )
+      : [];
+    if (pqReceipts.length > 0 || claimsHybrid > 0 || stripped.length > 0) {
       let pqOk = 0;
       let pqBad = 0;
       const pqDetail: string[] = [];
@@ -447,7 +501,7 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
         try {
           const problem = contextProblem(r);
           if (problem) throw new Error(problem);
-          const ok = ml_dsa65.verify(hexToBytes(r.pq_signature_hex as string), utf8(receiptSignedInput(r)), hexToBytes(r.pq_pubkey_hex as string));
+          const ok = mlDsaVerifyByKey(hexToBytes(r.pq_pubkey_hex as string), utf8(receiptSignedInput(r)), hexToBytes(r.pq_signature_hex as string), r.sig_suite ?? null);
           if (ok) pqOk++;
           else {
             pqBad++;
@@ -460,9 +514,11 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
       }
       checks.push({
         name: `ML-DSA-65 signature, quantum-resistant half (${pqReceipts.length} of ${receipts.length} receipts)`,
-        passed: pqBad === 0 && claimsHybrid === 0,
+        passed: pqBad === 0 && claimsHybrid === 0 && stripped.length === 0,
         detail:
-          pqBad === 0 && claimsHybrid === 0
+          stripped.length > 0
+            ? `${stripped.length} receipt(s) signed in their key's ML-DSA-65 era carry no ML-DSA-65 half. The quantum-resistant half was removed: the Ed25519 half alone does not prove them.`
+            : pqBad === 0 && claimsHybrid === 0
             ? `All ${pqOk} ML-DSA-65 signatures verify.`
             : claimsHybrid > 0 && pqBad === 0
               ? `${claimsHybrid} receipt(s) declare a hybrid sig_suite but carry no pq_signature_hex. The label claims more than the bytes deliver.`
@@ -472,6 +528,7 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
           algorithm: "ML-DSA-65 (FIPS 204), @noble/post-quantum",
           receipts_without_pq: String(receipts.length - pqReceipts.length),
           ...(claimsHybrid ? { suite_claimed_without_signature: String(claimsHybrid) } : {}),
+          ...(stripped.length ? { stripped_in_pq_era: stripped.slice(0, 3).map((r) => `${r.id} @ ${r.created_at}`).join(" · ") } : {}),
           ...(pqDetail.length ? { failures: pqDetail.join(" · ") } : {}),
         },
       });
@@ -696,7 +753,154 @@ export async function verifyPack(pack: EvidencePack, opts: VerifyOptions = {}): 
     });
   }
 
+  // 10. The addressee (EVIDENCE-PACK-FORMAT.md). An approval request names the one person it is asked of
+  //    when it is made (`addressee` on its request receipt); the decision names
+  //    the same addressee beside the person who decided (`decided_by`). Where the
+  //    request binds (`addressee_binds: true`, only that person may approve), an
+  //    approval by anyone else is a broken promise, and a decision whose request
+  //    receipt is in this pack must name the addressee that request named.
+  //    Only when the pack holds such receipts: no green tick on zero evidence.
+  const addr = checkAddressees(receipts);
+  if (addr.decisions > 0) {
+    checks.push({
+      name: "Each approval decided by the person it was asked of",
+      passed: addr.wrongDecider === 0 && addr.changedAddressee === 0,
+      detail:
+        addr.wrongDecider > 0
+          ? `${addr.wrongDecider} binding approval(s) were decided by someone other than their addressee.`
+          : addr.changedAddressee > 0
+            ? `${addr.changedAddressee} decision(s) name a different addressee than their own request receipt.`
+            : `${addr.decisions} approval decision(s) name their addressee; ${addr.bound} bind it and each was decided by that person. ${addr.pairedWithRequest} matched against their request receipt in this pack.`,
+      evidence: {
+        decisions: String(addr.decisions),
+        binding: String(addr.bound),
+        paired_with_request: String(addr.pairedWithRequest),
+        rule: "addressee_binds → actor === data.addressee; request.data.addressee === decision.data.addressee (same approval_id)",
+      },
+    });
+  }
+
+  // 11. Who acted on a release (EVIDENCE-PACK-FORMAT.md). A receipt that releases a
+  //     key or information names the party that acted (`actor`, a keyed commitment)
+  //     or states that no verified party exists and why (`actor_identity`: a type,
+  //     a null id, `unverified` assurance and a reason from a closed list). Never
+  //     both, and an absence is never invented: an unknown reason or a type that
+  //     does not match its reason fails. Releases that say neither are counted, not
+  //     failed: receipts written before 2026-12-08 carry no actor.
+  const who = checkReleaseActors(receipts);
+  if (who.releases > 0) {
+    checks.push({
+      name: "Each release names who acted, or states why no one can be",
+      passed: who.malformed === 0,
+      detail:
+        who.malformed > 0
+          ? `${who.malformed} release receipt(s) carry a malformed or contradictory actor statement.`
+          : `${who.releases} release receipt(s): ${who.named} name a party, ${who.statedAbsent} state a verified identity is absent (${Object.entries(who.reasons).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}), ${who.silent} say neither.`,
+      evidence: {
+        releases: String(who.releases),
+        named: String(who.named),
+        stated_absent: String(who.statedAbsent),
+        silent: String(who.silent),
+        rule: "actor XOR actor_identity{actor_type, actor_id:null, identity_assurance:'unverified', identity_reason ∈ ACTOR_ABSENCE}",
+      },
+    });
+  }
+
   return checks;
+}
+
+/** The surfaces on which a key or information leaves (check 11). */
+export const RELEASE_SURFACES: readonly string[] = [
+  "key.release", "seal.open", "vault.open", "env.open", "secret.read", "secret.pull",
+  "compliance.decrypt", "compliance.field_access", "capsule.access", "connector.read",
+  "agent.read", "ai.egress", "gateway.proxy", "broker.invoke", "fabric.fetch",
+  "channel.release", "reveal", "inbox.reveal", "mask.reveal", "pseudonym.rejoin",
+  "docusign.key_unwrap", "dke.decrypt", "cse.unwrap", "salesforce.cache_only_key.release",
+];
+
+/** The closed list of reasons a release may name no one, with the type each implies (check 11). */
+export const ACTOR_ABSENCE: Readonly<Record<string, string>> = {
+  anonymous_link_access: "link_holder",
+  activation_code_access: "code_holder",
+  anonymous_public_visitor: "public_visitor",
+  unauthenticated_request: "unauthenticated_caller",
+  unsigned_legacy_client: "unproven_device",
+  shared_secret_access: "secret_holder",
+  one_time_code_access: "code_holder",
+  unproven_channel_opener: "channel_opener",
+};
+
+/** Reasons that may only stand on a refusal: nothing is released to a caller no one identified. */
+export const REFUSAL_ONLY_ABSENCE: readonly string[] = ["unauthenticated_request"];
+
+/** The actor rule over a pack's release receipts (check 11), exported for tests and reuse. */
+export function checkReleaseActors(receipts: readonly Receipt[]): { releases: number; named: number; statedAbsent: number; silent: number; malformed: number; reasons: Record<string, number> } {
+  type Body = { surface?: unknown; decision?: unknown; actor?: unknown; actor_identity?: unknown; data?: Record<string, unknown> | null };
+  let releases = 0, named = 0, statedAbsent = 0, silent = 0, malformed = 0;
+  const reasons: Record<string, number> = {};
+  // A stated absence is exactly the four fields, a reason on the list and its own type.
+  const absenceOk = (v: unknown, decision: unknown): string | null => {
+    const a = v as Record<string, unknown> | null;
+    const reason = a && typeof a === "object" && typeof a.identity_reason === "string" ? a.identity_reason : "";
+    const ok = !!a && Object.prototype.hasOwnProperty.call(ACTOR_ABSENCE, reason)
+      && a.actor_type === ACTOR_ABSENCE[reason] && a.actor_id === null && a.identity_assurance === "unverified"
+      && Object.keys(a).length === 4
+      && !(REFUSAL_ONLY_ABSENCE.includes(reason) && decision !== "deny");
+    return ok ? reason : null;
+  };
+  for (const r of receipts) {
+    const b = (r.payload && typeof r.payload === "object" ? r.payload : {}) as Body;
+    if (typeof b.surface !== "string" || !RELEASE_SURFACES.includes(b.surface)) continue;
+    releases++;
+    // A second party recorded beside the actor (a channel's opener) is held to the same rule:
+    // committed as a party, or stated absent from the list, never a raw identifier.
+    const data = b.data && typeof b.data === "object" ? b.data : null;
+    if (data && data.initiator_identity !== undefined
+      && (data.initiator !== undefined || absenceOk(data.initiator_identity, "allow") === null)) { malformed++; continue; }
+    if (data && data.initiator !== undefined && !(typeof data.initiator === "string" && /^p1:[0-9a-f]{32}$/.test(data.initiator))) { malformed++; continue; }
+    const hasActor = b.actor !== undefined;
+    const hasAbsence = b.actor_identity !== undefined;
+    if (hasActor && hasAbsence) { malformed++; continue; }
+    if (hasActor) {
+      if (typeof b.actor === "string" && /^p1:[0-9a-f]{32}$/.test(b.actor)) named++;
+      else malformed++;
+      continue;
+    }
+    if (hasAbsence) {
+      const reason = absenceOk(b.actor_identity, b.decision);
+      if (reason) { statedAbsent++; reasons[reason] = (reasons[reason] ?? 0) + 1; } else malformed++;
+      continue;
+    }
+    silent++;
+  }
+  return { releases, named, statedAbsent, silent, malformed, reasons };
+}
+
+/** The addressee rule over a pack's receipts (check 9), exported for tests and reuse. */
+export function checkAddressees(receipts: readonly Receipt[]): { decisions: number; bound: number; wrongDecider: number; changedAddressee: number; pairedWithRequest: number } {
+  type Body = { surface?: unknown; decision?: unknown; actor?: unknown; data?: Record<string, unknown> | null };
+  const body = (r: Receipt): Body => (r.payload && typeof r.payload === "object" ? (r.payload as Body) : {});
+  const asked = new Map<string, unknown>();
+  for (const r of receipts) {
+    const b = body(r);
+    if (b.surface === "env.open.request" && b.data && typeof b.data.approval_id === "string" && "addressee" in b.data) asked.set(b.data.approval_id, b.data.addressee);
+  }
+  let decisions = 0, bound = 0, wrongDecider = 0, changedAddressee = 0, pairedWithRequest = 0;
+  for (const r of receipts) {
+    const b = body(r);
+    if (b.surface !== "env.open.approval" || b.decision !== "allow" || !b.data || typeof b.data.addressee !== "string") continue;
+    decisions++;
+    if (b.data.addressee_binds === true) {
+      bound++;
+      if (typeof b.actor !== "string" || b.actor !== b.data.addressee) wrongDecider++;
+    }
+    const id = b.data.approval_id;
+    if (typeof id === "string" && asked.has(id)) {
+      pairedWithRequest++;
+      if (asked.get(id) !== b.data.addressee) changedAddressee++;
+    }
+  }
+  return { decisions, bound, wrongDecider, changedAddressee, pairedWithRequest };
 }
 
 // ─── Release-bound receipts (trust debt G5) ─────────────────────────────────
@@ -740,6 +944,8 @@ export interface ReleaseExpectation {
 export interface PinnedChainKey {
   ed25519_pubkey_hex: string;
   ml_dsa65_pubkey_hex?: string | null;
+  /** A key's ML-DSA half at any level (65 or 87); newer entries use this name. */
+  ml_dsa_pubkey_hex?: string | null;
   retired_at?: string | null;
 }
 
@@ -768,9 +974,10 @@ export async function verifyReleaseReceipt(r: unknown, expect: ReleaseExpectatio
     const signed = utf8(receiptSignedInput({ event_hash: x.event_hash, prev_receipt_id: x.prev_receipt_id ?? null, created_at: x.created_at, sig_suite: x.sig_suite, scope_ref: x.scope_ref }));
     if (!(await ed25519Verify(key.ed25519_pubkey_hex, x.signature_hex, signed))) return no("the release receipt's signature does not verify");
     // A pinned post-quantum half is demanded too, against the PINNED key, never the one the receipt carries.
-    if (key.ml_dsa65_pubkey_hex) {
+    const pinnedPq = key.ml_dsa_pubkey_hex ?? key.ml_dsa65_pubkey_hex;
+    if (pinnedPq) {
       if (!x.pq_signature_hex) return no("the release receipt lacks its post-quantum signature");
-      if (!ml_dsa65.verify(hexToBytes(x.pq_signature_hex), signed, hexToBytes(key.ml_dsa65_pubkey_hex))) return no("the release receipt's post-quantum signature does not verify");
+      if (!mlDsaVerifyByKey(hexToBytes(pinnedPq), signed, hexToBytes(x.pq_signature_hex), x.sig_suite ?? null)) return no("the release receipt's post-quantum signature does not verify");
     }
     return { ok: true, receipt_id: x.id, chain_index: typeof x.chain_index === "number" ? x.chain_index : -1 };
   } catch (err) {

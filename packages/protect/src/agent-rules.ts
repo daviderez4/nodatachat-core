@@ -224,6 +224,9 @@ export interface SecretPattern {
  * The gate counts these in a tool's output after the call; agent-check counts
  * them in the history's tool results.
  */
+/** user:password@host in a connection URL, the password not a placeholder ([X], <X>, ${X} / $X, ***, xxxx, password). */
+const DB_CRED = String.raw`[^\s'":@\/]*:(?!\[|<|\$\{?[A-Za-z_]|\*{3,}|x{4,}(?![^\s'"@\/])|(?:your[-_]?)?pass(?:word)?(?![A-Za-z0-9]))[^\s'"@\/]+@[^\s'"]{2,}`;
+
 export const SECRET_PATTERNS: SecretPattern[] = [
   { id: "aws-access-key", name: "AWS Access Key", pattern: /(?:^|[^A-Z0-9])AKIA(?!X{16})[A-Z2-7]{16}(?:[^A-Z2-7]|$)/, severity: "critical" },
   { id: "aws-secret-key", name: "AWS Secret Key", pattern: /(?:aws_secret_access_key|aws_secret_key|secret_access_key)\s*[=:]\s*['"]?[A-Za-z0-9/+=]{40}['"]?/, severity: "critical" },
@@ -238,9 +241,10 @@ export const SECRET_PATTERNS: SecretPattern[] = [
   { id: "slack-webhook", name: "Slack Webhook", pattern: /hooks\.slack\.com\/services\/T[0-9A-Z]{8,}\/B[0-9A-Z]{8,}\/[0-9a-zA-Z]{24}/, severity: "high" },
   { id: "twilio-api-key", name: "Twilio API Key", pattern: /SK[0-9a-fA-F]{32}/, severity: "high" },
   { id: "sendgrid-api-key", name: "SendGrid API Key", pattern: /SG\.[0-9a-zA-Z_-]{22}\.[0-9a-zA-Z_-]{43}/, severity: "critical" },
-  { id: "postgres-uri", name: "PostgreSQL Connection String", pattern: /postgres(?:ql)?:\/\/[^\s'"]{10,}/, severity: "critical" },
-  { id: "mongodb-uri", name: "MongoDB Connection String", pattern: /mongodb(?:\+srv)?:\/\/[^\s'"]{10,}/, severity: "critical" },
-  { id: "redis-uri", name: "Redis Connection String", pattern: /redis(?:s)?:\/\/[^\s'"]{10,}/, severity: "high" },
+  // A connection string counts only with a password that is not a placeholder (folder-scan's DB_CRED).
+  { id: "postgres-uri", name: "PostgreSQL Connection String", pattern: new RegExp(`postgres(?:ql)?:\\/\\/${DB_CRED}`, "i"), severity: "critical" },
+  { id: "mongodb-uri", name: "MongoDB Connection String", pattern: new RegExp(`mongodb(?:\\+srv)?:\\/\\/${DB_CRED}`, "i"), severity: "critical" },
+  { id: "redis-uri", name: "Redis Connection String", pattern: new RegExp(`rediss?:\\/\\/${DB_CRED}`, "i"), severity: "high" },
   { id: "openai-key", name: "OpenAI API Key", pattern: /sk-[0-9a-zA-Z]{20,}T3BlbkFJ[0-9a-zA-Z]{20,}/, severity: "critical" },
   { id: "openai-project-key", name: "OpenAI API Key", pattern: /sk-(?:proj|svcacct|admin)-[0-9A-Za-z_-]{40,}/, severity: "critical" },
   { id: "anthropic-key", name: "Anthropic API Key", pattern: /sk-ant-[0-9a-zA-Z_-]{40,}/, severity: "critical" },

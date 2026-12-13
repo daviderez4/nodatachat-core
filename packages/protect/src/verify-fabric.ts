@@ -23,7 +23,7 @@
 //   npx @nodatachat/protect@3 verify-both-sides a-pack.json b-pack.json --blob <id>
 
 import { createHash, webcrypto } from "node:crypto";
-import { checkOrigin, contextEras, type PinnedKeys } from "./pinned-keys";
+import { checkOrigin, contextEras, mlDsaEras, type PinnedKeys } from "./pinned-keys";
 import { canonicalize, verifyPack, type CheckResult, type EvidencePack, type Receipt } from "./verify-pack";
 
 // Local, not imported from verify-pack: verify-pack is also bundled into the
@@ -181,7 +181,7 @@ export function folderChecks(payload: Record<string, unknown>): CheckResult[] {
 
 /** The root is the one the receiver's own pack records it approved (fabric.grant, stage folder_approve). */
 export async function verifyApprovalInPack(root: string, pack: EvidencePack, keys: PinnedKeys): Promise<CheckResult[]> {
-  const own = [...(await verifyPack(pack, { contextSince: contextEras(keys) })), checkOrigin(pack, keys)];
+  const own = [...(await verifyPack(pack, { contextSince: contextEras(keys), mlDsaSince: mlDsaEras(keys) })), checkOrigin(pack, keys)];
   const failed = own.filter((c) => !c.passed);
   const approvals = (pack?.nodata_evidence_pack?.receipts ?? []).filter((r) => {
     const ev = r.payload as { surface?: unknown; decision?: unknown; subject?: { stage?: unknown }; data?: { root?: unknown } } | null;
@@ -216,8 +216,9 @@ export function fabricDecisionsFor(pack: EvidencePack, blobId: string): SideHit[
 export async function verifyBothSides(packA: EvidencePack, packB: EvidencePack, blobId: string, keys: PinnedKeys): Promise<CheckResult[]> {
   const checks: CheckResult[] = [];
   const contextSince = contextEras(keys);
+  const mlDsaSince = mlDsaEras(keys);
   for (const [label, pack] of [["first", packA], ["second", packB]] as const) {
-    const own = [...(await verifyPack(pack, { contextSince })), checkOrigin(pack, keys)];
+    const own = [...(await verifyPack(pack, { contextSince, mlDsaSince })), checkOrigin(pack, keys)];
     const failed = own.filter((c) => !c.passed);
     checks.push({
       name: `The ${label} organisation's pack verifies`,
@@ -301,7 +302,7 @@ const WITHHELD_COUNTS = ["rows_withheld_by_policy", "spans_withheld", "files_den
 
 /** A release receipt in a verified pack, against what the agent received. */
 export async function verifyReleasedInPack(pack: EvidencePack, receiptId: string, received: unknown, keys: PinnedKeys): Promise<CheckResult[]> {
-  const own = [...(await verifyPack(pack, { contextSince: contextEras(keys) })), checkOrigin(pack, keys)];
+  const own = [...(await verifyPack(pack, { contextSince: contextEras(keys), mlDsaSince: mlDsaEras(keys) })), checkOrigin(pack, keys)];
   const failed = own.filter((c) => !c.passed);
   const checks: CheckResult[] = [
     { name: "The organisation's pack verifies", passed: failed.length === 0, detail: failed.length === 0 ? `${own.length} checks hold.` : `Fails: ${failed.map((c) => c.name).join("; ")}.` },

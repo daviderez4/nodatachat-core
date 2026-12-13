@@ -30,7 +30,7 @@ import { checkAgents, localEvents } from "./agent-history";
 import { reportHtml, reportLines, type Lang } from "./agent-history-report";
 import { acceptedByFlagLine, declinedLine, hasAgreed, isYes, noTerminalLines, recordAgreement, termsFile, termsLines, termsQuestion } from "./agent-terms";
 import { runCheckVectors } from "./check-vectors";
-import { checkOrigin, contextEras, loadPinnedKeys, NODATA_KEYS_PATH } from "./pinned-keys";
+import { checkOrigin, contextEras, loadPinnedKeys, mlDsaEras, NODATA_KEYS_PATH } from "./pinned-keys";
 import { inspectNdc, type NdcManifest } from "./seal-v3";
 import { verifyApprovalInPack, verifyBothSides, verifyRelayReceipt, verifyReleasedInPack } from "./verify-fabric";
 import { verifyPack, type CheckResult, type EvidencePack } from "./verify-pack";
@@ -86,17 +86,19 @@ export async function main(argv: string[], out: (line: string) => void = (l) => 
   }
   let origin;
   let contextSince: Record<string, string> = {};
+  let mlDsaSince: Record<string, string> = {};
   try {
     const keys = loadPinnedKeys(keysFile ?? NODATA_KEYS_PATH);
     origin = checkOrigin(pack, keys, keysFile ? `the keys in ${keysFile}` : undefined);
     // When each pinned key began signing in receipt contexts, from the keys
     // file (never from the pack): the downgrade rule's cutover.
     contextSince = contextEras(keys);
+    mlDsaSince = mlDsaEras(keys);
   } catch (err) {
     origin = { name: "Signer", passed: false, detail: `cannot read the keys file (${(err as Error).message})` };
   }
   // The integrity checks prove the maths; the last one proves whose key did it.
-  const checks = [...(await verifyPack(pack, { contextSince })), origin];
+  const checks = [...(await verifyPack(pack, { contextSince, mlDsaSince })), origin];
   for (const c of checks) {
     out(`${c.passed ? "PASS" : "FAIL"}  ${c.name}`);
     out(`      ${c.detail}`);

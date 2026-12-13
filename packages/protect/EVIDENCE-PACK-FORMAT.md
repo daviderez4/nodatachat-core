@@ -107,8 +107,13 @@ It never parses to a date type, because that would drop microseconds.
    signed) is *skipped*, not failed. A pack in which no receipt is signed does
    **not** pass: it proves nothing without NoData.
 4. **Receipt ML-DSA-65:** the quantum-resistant signature over the same bytes.
-   Absent is skipped. A receipt whose `sig_suite` claims ML-DSA but which carries
-   no PQ signature fails.
+   Absent is skipped only before the post-quantum era: before the signing key's
+   `ml_dsa_since` (as published in `NODATA-KEYS.json`) plus 15 minutes, and before
+   2026-09-07T08:00:29.322Z, from when every NoData chain signs both halves. A
+   decision or operator receipt signed later with no ML-DSA-65 half was stripped,
+   and fails: the Ed25519 half alone does not stand against a quantum forger.
+   A receipt whose `sig_suite` claims ML-DSA but which carries no PQ signature
+   fails.
 5. **Chain coherence:** where the pack holds the receipt at `chain_index − 1`,
    `prev_receipt_id` must name it. Gaps are reported; they are expected when the
    export covers only part of the chain. Two signed receipts naming the same
@@ -139,6 +144,48 @@ It never parses to a date type, because that would drop microseconds.
    quietly: a new key counts only once a new version lists it, publicly, next to
    the old ones. To check the example pack, pass its test keys:
    `verify-pack EVIDENCE-PACK-EXAMPLE.json --keys EVIDENCE-PACK-EXAMPLE-KEYS.json`.
+
+10. **Addressee** (only when some approval decision names an `addressee`): every
+   decision receipt signs who made it, as `actor`: a commitment to that party on
+   the receipt's chain (`p1:` + 32 hex), equal for the same party on the same
+   chain and naming no one. An approval request names the one person it is asked
+   of when it is made (`data.addressee` on its `env.open.request` receipt: that
+   person's commitment on the same chain, or `org_admins`). The decision
+   (`env.open.approval`, decision `allow`) names the same `addressee`. Where
+   `addressee_binds` is `true` (only that person may approve), the decision's
+   `actor` must equal `addressee`. Where the pack also holds the request receipt
+   with the same `approval_id`, both must name the same addressee: the person a
+   request waits for cannot change after it is asked.
+
+11. **Who acted on a release** (only when the pack holds a receipt on a release
+   surface: a key or information leaving, such as `key.release`, `seal.open`,
+   `secret.pull`, `connector.read`, `ai.egress`). Such a receipt names the party
+   that acted (`actor`, as in check 10), or states that no verified party exists
+   and why, as `actor_identity`:
+   `{ "actor_type": …, "actor_id": null, "identity_assurance": "unverified", "identity_reason": … }`.
+   The reasons are a closed list, each with its type: `anonymous_link_access`
+   (`link_holder`: whoever holds the link opens it), `activation_code_access`
+   (`code_holder`: a shared activation code, no named person),
+   `anonymous_public_visitor` (`public_visitor`: a signed-out public page),
+   `unauthenticated_request` (`unauthenticated_caller`: a refusal before any
+   identity was proven; on a refusal only, never on a release),
+   `unsigned_legacy_client` (`unproven_device`: an old client that names a device
+   but does not sign; the device is claimed, not proven), `shared_secret_access`
+   (`secret_holder`: a password or secret several people may hold; the secret is
+   proven, the person is not), `one_time_code_access` (`code_holder`: a one-time
+   code sent to the other side of a channel; the code is proven, the person is
+   not), `unproven_channel_opener` (`channel_opener`: the party who opened a
+   channel, as its record keeps it, a device named but never proven; used for
+   the opener a channel receipt records beside the party who acted). A channel
+   release records two parties and never folds them into one: who took the
+   bytes is the `actor` (or `actor_identity`), and who opened the channel is
+   `data.initiator` (a commitment) or `data.initiator_identity` (an absence
+   from the same list); an opener that is neither, or both, fails. A receipt with both, an unknown reason, a type that does not match its reason,
+   or an actor that is not a commitment fails. A release that states neither is
+   counted and shown, not failed: receipts written before this rule carry
+   neither. A stated absence says the truth (the release happened, the person
+   behind it was not identified); it is never filled with a device fingerprint or
+   another guess.
 
 The pack passes only when every check that applies passes. **No check passes on
 missing evidence.**
