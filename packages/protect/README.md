@@ -122,6 +122,22 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### Long values: half a content key (3.17.0)
+
+A secret past 1018 bytes is sealed on the computer under a random content key, and only that key is split, so NoData
+still holds half a key. `check-vectors` now recomputes two long-value vectors too (5 in all), and an older join refuses
+a long value instead of returning a wrong one. [`SPLIT-KEY-FORMAT.md`](SPLIT-KEY-FORMAT.md), "Long values".
+
+### Every release says who acted, or why no one can be named (3.16.0)
+
+`verify-pack` check 11 reads, on every release receipt, the signed `actor` (a commitment to a verified party) or
+`actor_identity` (no named party, with a reason from a closed list: link holder, code holder, public visitor,
+unproven device, secret holder, channel opener, and a caller no one identified, which may stand on a refusal only).
+A receipt with both, a reason off the list, a type that does not match its reason, or an id in an absence fails.
+A channel release records two parties apart: who took the bytes, and who opened the channel (`data.initiator` or
+`data.initiator_identity`). A release that states neither is counted and shown, not failed: older receipts carry
+neither. [`EVIDENCE-PACK-FORMAT.md`](EVIDENCE-PACK-FORMAT.md) item 11.
+
 ### NoData's chain key is now category 5 (3.15.0)
 
 `NODATA-KEYS.json` pins `nd-chain-2026-12-04-f3b4`, born at ML-DSA-87 (NIST category 5), which signs every receipt
@@ -240,7 +256,7 @@ carries the same steps, with no path, no link and no script.
 ## Coming next
 
 Each release adds only what is needed to verify a claim NoData makes: next is
-how the organisation's 12 words become its master key (G2).
+how the organisation's recovery words (24; 12 for an older phrase) become its master key (G2).
 
 Requires Node 20.19 or later. The one dependency is `@noble/post-quantum`, for
 ML-DSA-65, which Node does not provide.
