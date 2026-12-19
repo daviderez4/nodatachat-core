@@ -20,6 +20,9 @@
 //   npx @nodatachat/protect@3 verify-released pack.json --receipt <id> --received response.json
 //                                                   what an AI agent received is what the signed
 //                                                   receipt released, and what it withheld
+//   npx @nodatachat/protect@3 verify-disclosure pack.json --receipt <id> --manifest m.json [--view copy.txt] [--open o.json]
+//                                                   a redacted copy is the original minus exactly the
+//                                                   spans it marks withheld (signed redaction)
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -32,13 +35,14 @@ import { acceptedByFlagLine, declinedLine, hasAgreed, isYes, noTerminalLines, re
 import { runCheckVectors } from "./check-vectors";
 import { checkOrigin, contextEras, loadPinnedKeys, mlDsaEras, NODATA_KEYS_PATH } from "./pinned-keys";
 import { inspectNdc, type NdcManifest } from "./seal-v3";
-import { verifyApprovalInPack, verifyBothSides, verifyRelayReceipt, verifyReleasedInPack } from "./verify-fabric";
+import { verifyApprovalInPack, verifyBothSides, verifyDisclosureInPack, verifyRelayReceipt, verifyReleasedInPack } from "./verify-fabric";
 import { verifyPack, type CheckResult, type EvidencePack } from "./verify-pack";
 
 const USAGE =
   "usage: protect agent-check [--days N] [--lang he] [--accept-terms] | protect check-vectors | protect verify-pack <pack.json> [--keys <keys.json>] | protect inspect-seal <file.ndc>" +
   " | protect verify-relay-receipt <receipt.json> [--opened <file>] [--approval <receiver-pack.json>] | protect verify-both-sides <a-pack.json> <b-pack.json> --blob <id>" +
-  " | protect verify-released <pack.json> --receipt <id> --received <response.json>";
+  " | protect verify-released <pack.json> --receipt <id> --received <response.json>" +
+  " | protect verify-disclosure <pack.json> --receipt <id> --manifest <manifest.json> [--view <copy.txt>] [--open <opening.json>] [--ref doc:N]";
 
 /** What agent-check needs from the outside world, so a test can stand in for it. */
 export interface AgentCheckIo {
@@ -71,6 +75,10 @@ export async function main(argv: string[], out: (line: string) => void = (l) => 
   if (cmd === "verify-released" && file) {
     const opts = flags(argv.slice(2), ["--receipt", "--received"]);
     if (opts && opts["--receipt"] && opts["--received"]) return released(file, opts["--receipt"], opts["--received"], out);
+  }
+  if (cmd === "verify-disclosure" && file) {
+    const opts = flags(argv.slice(2), ["--receipt", "--manifest", "--view", "--open", "--ref"]);
+    if (opts && opts["--receipt"] && opts["--manifest"]) return disclosure(file, opts["--receipt"], opts["--manifest"], opts["--view"], opts["--open"], opts["--ref"], out);
   }
   if (cmd === "verify-both-sides" && file && flag && argv[3] === "--blob" && argv[4]) return bothSides(file, flag, argv[4], out);
   if (cmd !== "verify-pack" || !file || (flag !== undefined && (flag !== "--keys" || !keysFile))) {
@@ -168,6 +176,39 @@ async function released(packFile: string, receiptId: string, receivedFile: strin
   const received = readJson(receivedFile, out);
   if (!pack || received === undefined) return 1;
   return report(await verifyReleasedInPack(pack, receiptId, received, loadPinnedKeys()), `release ${receiptId}`, out);
+}
+
+/**
+ * A redacted copy against the organisation's signed release receipt. The manifest
+ * file is the manifest itself, or the retrieve response that carried it
+ * ({ disclosure: { view, manifest } }), in which case the view may come from it.
+ */
+async function disclosure(packFile: string, receiptId: string, manifestFile: string, viewFile: string | undefined, openFile: string | undefined, ref: string | undefined, out: (line: string) => void): Promise<number> {
+  const pack = readJson(packFile, out) as EvidencePack | undefined;
+  type Carried = { ref?: unknown; view?: unknown; manifest?: unknown };
+  const raw = readJson(manifestFile, out) as { disclosure?: Carried; disclosures?: Array<Carried | null> } | undefined;
+  if (!pack || raw === undefined) return 1;
+  // A folder response carries one per file: --ref doc:N picks it (the first when not given).
+  const fromFolder = raw && typeof raw === "object" && Array.isArray(raw.disclosures)
+    ? raw.disclosures.find((d) => d && (ref === undefined || d.ref === ref)) ?? null
+    : null;
+  const carried = fromFolder ?? (raw && typeof raw === "object" && raw.disclosure && typeof raw.disclosure === "object" ? raw.disclosure : null);
+  const manifest = carried ? carried.manifest : raw;
+  let view: Buffer;
+  if (viewFile) {
+    try { view = readFileSync(viewFile); } catch (err) { out(`FAIL: cannot read ${viewFile} (${(err as Error).message})`); return 1; }
+  } else if (carried && typeof carried.view === "string") {
+    view = Buffer.from(carried.view, "utf8");
+  } else {
+    out("FAIL: give the redacted copy with --view, or a response that carries disclosure.view");
+    return 1;
+  }
+  let opening: unknown;
+  if (openFile) {
+    opening = readJson(openFile, out);
+    if (opening === undefined) return 1;
+  }
+  return report(await verifyDisclosureInPack(pack, receiptId, view, manifest, loadPinnedKeys(), opening), `redacted copy, release ${receiptId}`, out);
 }
 
 /** One envelope on both organisations' chains: two packs, one exported by each side. */

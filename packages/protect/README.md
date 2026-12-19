@@ -122,6 +122,31 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### Three promises, each its own line; an opening tied to its receipt (3.19.0)
+
+`verify-disclosure` now reports the three promises of a signed redaction separately: **fidelity** (every shown word
+is in the original, unchanged), **nothing added** (no content the original did not have) and **placement** (every
+withheld area is marked where it was, with its type). With `--open`, it also finds the opening's receipt in the
+organisation's pack: which span was opened, for whom (by fingerprint) and by whose role.
+([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §5).
+
+### A redacted copy is the original, minus exactly what it marks (3.18.0)
+
+A document release can carry a signed redaction: the original is cut at its sensitive spans into salted leaves, one
+Merkle root (`source_root`) is signed on the release receipt, and the redacted copy travels with a manifest. From the
+copy and the manifest alone this recomputes the root: every shown byte is verbatim from the original, nothing was
+added, and each withheld span is where the copy marks it and of the type it names. The original is never needed.
+
+```bash
+npx @nodatachat/protect@3 verify-disclosure org-pack.json --receipt <release_receipt_id> --manifest response.json
+```
+
+With `--open opening.json` it also checks one withheld span the organisation opened for you: the content is exactly
+what the copy withheld there. A folder response carries one manifest per file; `--ref doc:N` picks one.
+
+It proves what the copy is relative to the original, not that the detector found every sensitive span
+([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §5).
+
 ### Long values: half a content key (3.17.0)
 
 A secret past 1018 bytes is sealed on the computer under a random content key, and only that key is split, so NoData

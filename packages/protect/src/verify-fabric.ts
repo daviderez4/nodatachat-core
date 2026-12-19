@@ -288,7 +288,7 @@ export function releasedValue(received: unknown): unknown {
 
 /** The forms a release commits to. Rows, table context and folders: sha256 of
  *  the canonical JSON. A document's chunks: sha256 of their text joined by a
- *  blank line (lib/capsule/projection, the same on the server and the holder). */
+ *  blank line (the same on the server and the holder). */
 export function releasedDigests(value: unknown): string[] {
   const out = [createHash("sha256").update(canonicalize(value)).digest("hex")];
   if (Array.isArray(value) && value.length > 0 && value.every((c) => c && typeof (c as { text?: unknown }).text === "string")) {
@@ -300,17 +300,23 @@ export function releasedDigests(value: unknown): string[] {
 const WITHHELD_FIELDS = ["columns_withheld", "columns_requested_not_granted", "keys_never_derived", "withheld_types", "dropped_columns"] as const;
 const WITHHELD_COUNTS = ["rows_withheld_by_policy", "spans_withheld", "files_denied"] as const;
 
-/** A release receipt in a verified pack, against what the agent received. */
-export async function verifyReleasedInPack(pack: EvidencePack, receiptId: string, received: unknown, keys: PinnedKeys): Promise<CheckResult[]> {
+/** The organisation's pack, verified, and one receipt's signed data from it. */
+async function receiptInVerifiedPack(pack: EvidencePack, receiptId: string, keys: PinnedKeys): Promise<{ checks: CheckResult[]; r?: Receipt; data?: Record<string, unknown> }> {
   const own = [...(await verifyPack(pack, { contextSince: contextEras(keys), mlDsaSince: mlDsaEras(keys) })), checkOrigin(pack, keys)];
   const failed = own.filter((c) => !c.passed);
   const checks: CheckResult[] = [
     { name: "The organisation's pack verifies", passed: failed.length === 0, detail: failed.length === 0 ? `${own.length} checks hold.` : `Fails: ${failed.map((c) => c.name).join("; ")}.` },
   ];
   const r = (pack?.nodata_evidence_pack?.receipts ?? []).find((x) => x.id === receiptId);
-  if (!r) return [...checks, { name: "The release receipt is in the pack", passed: false, detail: `No receipt ${receiptId} in this pack.` }];
+  if (!r) return { checks: [...checks, { name: "The release receipt is in the pack", passed: false, detail: `No receipt ${receiptId} in this pack.` }] };
   const p = (r.payload ?? {}) as { data?: Record<string, unknown> } & Record<string, unknown>;
-  const data = (p.data && typeof p.data === "object" ? p.data : p) as Record<string, unknown>;
+  return { checks, r, data: (p.data && typeof p.data === "object" ? p.data : p) as Record<string, unknown> };
+}
+
+/** A release receipt in a verified pack, against what the agent received. */
+export async function verifyReleasedInPack(pack: EvidencePack, receiptId: string, received: unknown, keys: PinnedKeys): Promise<CheckResult[]> {
+  const { checks, r, data } = await receiptInVerifiedPack(pack, receiptId, keys);
+  if (!r || !data) return checks;
   const committed = typeof data.released_sha256 === "string" ? data.released_sha256.toLowerCase() : null;
   const digests = releasedDigests(releasedValue(received));
   const got = committed !== null && digests.includes(committed) ? committed : digests[0];
@@ -338,3 +344,188 @@ export async function verifyReleasedInPack(pack: EvidencePack, receiptId: string
   return checks;
 }
 
+
+// ── Signed redaction (FABRIC-RECEIPT-FORMAT.md §5) ───────────────────────────
+// A redacted copy (the "view") and its manifest recompute one RFC 6962 root over
+// the original's segments. Re-implemented from the spec with node:crypto only;
+// the product's own implementation is held to the same answers by its tests.
+
+export const DISCLOSURE_SCHEME = "nodata.disclosure/v1";
+export type DisclosedSegment = { k: string; salt: string; len: number } | { k: string; c: string };
+export interface Disclosure { scheme: string; root: string; segments: DisclosedSegment[] }
+/** The three promises a signed redaction makes, each checked on its own (FABRIC-RECEIPT-FORMAT.md §5). */
+export interface DisclosurePromise { ok: boolean; detail: string }
+export interface DisclosurePromises { fidelity: DisclosurePromise; nothing_added: DisclosurePromise; placement: DisclosurePromise }
+export type DisclosureVerdict =
+  | { ok: true; root: string; spans_revealed: number; spans_withheld: number; withheld_types: string[]; promises: DisclosurePromises }
+  | { ok: false; error: string; promises?: DisclosurePromises };
+
+function rfc6962Root(leaves: string[]): string {
+  if (!leaves.length) return "0".repeat(64);
+  let level: Buffer[] = leaves.map((h) => sha(Buffer.concat([Buffer.from([0x00]), Buffer.from(h, "hex")])));
+  while (level.length > 1) {
+    const next: Buffer[] = [];
+    for (let i = 0; i < level.length; i += 2) next.push(level[i + 1] ? sha(Buffer.concat([Buffer.from([0x01]), level[i], level[i + 1]])) : level[i]);
+    level = next;
+  }
+  return level[0].toString("hex");
+}
+const disclosureLeaf = (i: number, k: string, c: string) => sha(`nodata.disclosure.leaf.v1|${i}|${k}|${c}`).toString("hex");
+const disclosureContent = (salt: string, content: Buffer) => sha(Buffer.concat([Buffer.from(`nodata.disclosure.content.v1|${salt}|`, "utf8"), content])).toString("hex");
+
+/**
+ * Recompute the root from a copy's bytes and its manifest, promise by promise:
+ *   fidelity       every shown word is in the original, unchanged (the root recomputes);
+ *   nothing_added  every byte of the copy is accounted for, no more and no less;
+ *   placement      every withheld area is marked where it was, with its type.
+ * Trusts nothing but the manifest's shape. Fidelity is decided only over a copy of the right shape.
+ */
+export function verifyDisclosure(view: Buffer, disclosure: unknown): DisclosureVerdict {
+  const d = disclosure as Partial<Disclosure> | null;
+  if (!d || d.scheme !== DISCLOSURE_SCHEME || typeof d.root !== "string" || !HEX64.test(d.root) || !Array.isArray(d.segments) || d.segments.length > 200_000) {
+    return { ok: false, error: `not a ${DISCLOSURE_SCHEME} manifest` };
+  }
+  const leaves: string[] = [];
+  const types = new Set<string>();
+  const misplaced: string[] = [];
+  let short = false, at = 0, revealed = 0, withheld = 0;
+  for (let i = 0; i < d.segments.length; i++) {
+    const s = d.segments[i] as Record<string, unknown>;
+    const k = s?.k;
+    if (typeof k !== "string" || !(k === "text" || /^span:[A-Za-z0-9_.-]{1,64}$/.test(k))) return { ok: false, error: `segment ${i}: bad kind` };
+    if (typeof s.salt === "string") {
+      const len = s.len as number;
+      if (!HEX64.test(s.salt) || !Number.isInteger(len) || len < 0) return { ok: false, error: `segment ${i}: bad revealed segment` };
+      if (at + len > view.length) short = true;
+      leaves.push(disclosureLeaf(i, k, disclosureContent(s.salt, view.subarray(at, at + len))));
+      at += len;
+      if (k !== "text") revealed++;
+    } else if (typeof s.c === "string" && HEX64.test(s.c) && k !== "text") {
+      const type = k.slice(5);
+      const ph = Buffer.from(`[${type}]`, "utf8");
+      if (!view.subarray(at, at + ph.length).equals(ph)) misplaced.push(`[${type}] at segment ${i}`);
+      leaves.push(disclosureLeaf(i, k, s.c));
+      at += ph.length;
+      withheld++;
+      types.add(type);
+    } else {
+      return { ok: false, error: `segment ${i}: neither revealed nor withheld` };
+    }
+  }
+  const placement: DisclosurePromise = misplaced.length
+    ? { ok: false, detail: `not marked where it was withheld: ${misplaced.slice(0, 5).join(", ")}${misplaced.length > 5 ? ` (+${misplaced.length - 5})` : ""}` }
+    : { ok: true, detail: withheld ? `${withheld} withheld area(s), each marked in place with its type (${[...types].sort().join(", ")})` : "nothing was withheld" };
+  const extra = view.length - at;
+  const nothingAdded: DisclosurePromise = short || extra < 0
+    ? { ok: false, detail: `the copy is ${Math.max(at - view.length, 1)} byte(s) shorter than the manifest accounts for: content is missing` }
+    : extra > 0
+      ? { ok: false, detail: `the copy has ${extra} byte(s) the original did not have` }
+      : { ok: true, detail: "every byte of the copy is accounted for by the manifest" };
+  const whole = !short && extra === 0;
+  const root = whole ? rfc6962Root(leaves) : null;
+  const fidelity: DisclosurePromise = !whole
+    ? { ok: false, detail: "not decided: the copy does not have the shape the manifest describes" }
+    : root === d.root
+      ? { ok: true, detail: `every shown word is in the original under root ${d.root.slice(0, 16)}…, unchanged` }
+      : { ok: false, detail: "a shown word differs from the original: the recomputed root is not the manifest's" };
+  const promises: DisclosurePromises = { fidelity, nothing_added: nothingAdded, placement };
+  if (!fidelity.ok || !nothingAdded.ok || !placement.ok) {
+    return { ok: false, error: `broken: ${(Object.keys(promises) as Array<keyof DisclosurePromises>).filter((x) => !promises[x].ok).join(", ")}`, promises };
+  }
+  return { ok: true, root: root as string, spans_revealed: revealed, spans_withheld: withheld, withheld_types: [...types].sort(), promises };
+}
+
+/** An opening of one withheld segment (the organisation's, from its kept seed). */
+export interface DisclosureOpening { scheme: string; root: string; i: number; k: string; salt: string; content: string; to?: string; receipt_id?: string }
+
+/** The recipient as the organisation's receipt hashes it: trimmed, case-folded, inner spaces collapsed. */
+export const openingRecipientSha256 = (to: string) => sha(to.trim().toLowerCase().replace(/\s+/g, " ")).toString("hex");
+
+/** The receipt that recorded an opening: which span of which original, in which delivery, for whom, by whose authority. */
+function openingReceiptChecks(pack: EvidencePack, opening: DisclosureOpening, releaseReceiptId: string, viewSha256: string): CheckResult {
+  const name = "The opening was recorded by the organisation, for this delivery and this recipient";
+  if (!opening.receipt_id || !opening.to) return { name, passed: false, detail: "This opening names no receipt or no recipient, so nothing ties it to a recorded opening." };
+  const r = (pack?.nodata_evidence_pack?.receipts ?? []).find((x) => x.id === opening.receipt_id);
+  if (!r) return { name, passed: false, detail: `No receipt ${opening.receipt_id} in this pack.` };
+  const p = (r.payload ?? {}) as { data?: Record<string, unknown> } & Record<string, unknown>;
+  const d = (p.data && typeof p.data === "object" ? p.data : p) as Record<string, unknown>;
+  const wrong: string[] = [];
+  if (d.kind !== "redaction_span_opened") wrong.push("it is not an opening receipt");
+  if (d.source_root !== opening.root) wrong.push("another root");
+  // Every copy of one original shares its root: the opening is bound to this delivery too.
+  if (d.release_receipt_id !== releaseReceiptId) wrong.push(`another release (${String(d.release_receipt_id)})`);
+  if (d.view_sha256 !== viewSha256) wrong.push("another copy");
+  if (d.segment !== opening.i) wrong.push(`segment ${String(d.segment)}, not ${opening.i}`);
+  if (d.span_kind !== opening.k) wrong.push(`kind ${String(d.span_kind)}, not ${opening.k}`);
+  if (d.recipient_sha256 !== openingRecipientSha256(opening.to)) wrong.push("another recipient");
+  const authority = d.authority && typeof d.authority === "object" ? (d.authority as { role?: unknown }).role : undefined;
+  return wrong.length
+    ? { name, passed: false, detail: `Receipt ${opening.receipt_id} records ${wrong.join(", ")}.` }
+    : { name, passed: true, detail: `Receipt #${r.chain_index} (${r.created_at}) records opening segment ${opening.i} (${opening.k.slice(5)}) of this original, in this release of this copy, for this recipient${typeof authority === "string" ? `, by a ${authority}` : ""}; it names the recipient only by fingerprint.` };
+}
+export const OPENING_SCHEME = "nodata.disclosure.opening/v1";
+
+/** Does the opening match the withheld commitment at its index, in this manifest? */
+export function disclosureOpeningHolds(disclosure: Disclosure, opening: unknown): { ok: boolean; detail: string } {
+  const o = opening as Partial<DisclosureOpening> | null;
+  if (!o || o.scheme !== OPENING_SCHEME || typeof o.content !== "string" || typeof o.salt !== "string" || !HEX64.test(o.salt) || !Number.isInteger(o.i) || typeof o.k !== "string") {
+    return { ok: false, detail: `not a ${OPENING_SCHEME} opening` };
+  }
+  if (o.root !== disclosure.root) return { ok: false, detail: "the opening names another root than this manifest" };
+  const s = disclosure.segments[o.i as number] as Record<string, unknown> | undefined;
+  if (!s || typeof s.c !== "string") return { ok: false, detail: `segment ${o.i} is not withheld in this copy` };
+  if (s.k !== o.k) return { ok: false, detail: `segment ${o.i} is ${String(s.k)}, the opening says ${o.k}` };
+  const ok = disclosureContent(o.salt, Buffer.from(o.content, "utf8")) === s.c;
+  return { ok, detail: ok ? `segment ${o.i} (${o.k.slice(5)}, ${Buffer.byteLength(o.content, "utf8")} bytes) is exactly what the copy withheld there.` : `the opened content does not match segment ${o.i}'s commitment` };
+}
+
+/** The receipt's signed root and view for this copy: a document's, or one file's of a folder. */
+function signedFor(data: Record<string, unknown>, root: string | null): { root: string | null; view: string | null } {
+  const low = (v: unknown) => (typeof v === "string" ? v.toLowerCase() : null);
+  if (Array.isArray(data.disclosures)) {
+    const hit = (data.disclosures as Array<Record<string, unknown>>).find((d) => low(d?.source_root) === root);
+    if (hit) return { root: low(hit.source_root), view: low(hit.view_sha256) };
+  }
+  return { root: low(data.source_root), view: low(data.view_sha256) };
+}
+
+/** A redacted copy and its manifest, against the organisation's signed release receipt. */
+export async function verifyDisclosureInPack(pack: EvidencePack, receiptId: string, view: Buffer, disclosure: unknown, keys: PinnedKeys, opening?: unknown): Promise<CheckResult[]> {
+  const v = verifyDisclosure(view, disclosure);
+  const { checks, r, data } = await receiptInVerifiedPack(pack, receiptId, keys);
+  // The three promises, each its own line (a malformed manifest is one line saying so).
+  if (!v.promises) {
+    checks.push({ name: "The manifest is a signed-redaction manifest", passed: false, detail: v.ok ? "" : v.error });
+  } else {
+    checks.push({ name: "Fidelity: every shown word is in the original, unchanged", passed: v.promises.fidelity.ok, detail: v.promises.fidelity.detail });
+    checks.push({ name: "Nothing added: no content the original did not have", passed: v.promises.nothing_added.ok, detail: v.promises.nothing_added.detail });
+    checks.push({ name: "Placement: every withheld area is marked where it was, with its type", passed: v.promises.placement.ok, detail: v.promises.placement.detail });
+  }
+  if (opening !== undefined) {
+    const o = v.ok ? disclosureOpeningHolds(disclosure as Disclosure, opening) : { ok: false, detail: "the copy does not verify, so no opening can be tied to it" };
+    checks.push({ name: "The opened span is the one the copy withheld", passed: o.ok, detail: o.ok ? `${o.detail} Only this span is opened: every other withheld area stays a salted commitment whose salt this opening does not give.` : o.detail });
+    if (opening && typeof opening === "object") checks.push(openingReceiptChecks(pack, opening as DisclosureOpening, receiptId, createHash("sha256").update(view).digest("hex")));
+  }
+  if (!r || !data) return checks;
+  const signed = signedFor(data, v.ok ? v.root : null);
+  const signedRoot = signed.root;
+  checks.push({
+    name: "The signed receipt names that root",
+    passed: v.ok && signedRoot === v.root,
+    detail: signedRoot === null
+      ? `Receipt ${receiptId} carries no source_root, so the copy cannot be tied to it.`
+      : v.ok && signedRoot === v.root
+        ? `source_root equals the recomputed root (receipt #${r.chain_index}, ${r.created_at}).`
+        : `The receipt signs ${signedRoot.slice(0, 16)}…, not this copy's root.`,
+  });
+  const signedView = signed.view;
+  const got = createHash("sha256").update(view).digest("hex");
+  checks.push({
+    name: "The signed receipt released this copy",
+    passed: signedView === got,
+    detail: signedView === null
+      ? `Receipt ${receiptId} carries no view_sha256.`
+      : signedView === got ? `sha256 ${got.slice(0, 16)}… equals the signed view_sha256.` : `sha256 of this copy is ${got.slice(0, 16)}…; the receipt released ${signedView.slice(0, 16)}….`,
+  });
+  return checks;
+}
