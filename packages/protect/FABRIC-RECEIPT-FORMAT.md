@@ -104,6 +104,89 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 
 This proves what was released through the door. It does not prove what a model absorbed by another path (a cache, another tool, a copy already held in the clear): that bypass is closed only where the data is sealed at rest.
 
+## 5. A redacted copy: what was shown is the original, minus exactly what it marks
+
+Section 4 proves that what an agent received is what the receipt released. It does not prove, on its own, that the released text is the original with parts removed rather than something else: that tie (`source_sha256` to `released_sha256`) is NoData's signature, or the holder's word when the holder projected. A signed redaction makes it a computation anyone can run, without the original.
+
+The original is cut at the sensitive spans the projection detected, into an ordered list of segments: the text between spans (`text`), and each span with its type (`span:<type>`, for example `span:id_number`). Each segment is one leaf, and the leaves one root, by the RFC 6962 tree of §3:
+
+```
+salt_i  = HMAC-SHA256(seed, "nodata.disclosure.salt.v1|" + i)                      hex
+c_i     = sha256("nodata.disclosure.content.v1|" + salt_i + "|" ‖ UTF-8 bytes of the segment)   hex
+leaf_i  = sha256("nodata.disclosure.leaf.v1|" + i + "|" + kind_i + "|" + c_i)        hex
+root    = RFC 6962 over leaf_0 … leaf_n-1, in order (leaf sha256(0x00 | leaf), node sha256(0x01 | l | r), an odd node promoted)
+```
+
+The root (`source_root`) depends on the original and the seed only, so every redacted copy of the same original has the same root. It is signed on the release receipt beside `view_sha256`, the sha256 of the whole redacted copy (the "view"): the original with each withheld span replaced by `[<type>]`.
+
+The copy travels with its manifest:
+
+```json
+{
+  "scheme": "nodata.disclosure/v1",
+  "root": "<source_root>",
+  "segments": [
+    { "k": "text", "salt": "<salt_0>", "len": 7 },
+    { "k": "span:full_name", "salt": "<salt_1>", "len": 9 },
+    { "k": "span:id_number", "c": "<c_2>" }
+  ]
+}
+```
+
+A revealed segment gives its salt and its length in UTF-8 bytes: the verifier reads that many bytes of the copy and computes `c_i` itself. A withheld segment gives only `c_i`: the copy must show exactly `[<type>]` at that point.
+
+A signed redaction makes three promises, and the verifier checks each on its own, so a failure says which one broke:
+
+1. **Fidelity.** Every word shown in the copy is in the original, unchanged: the root recomputed over the copy's bytes equals the manifest's (and the receipt's). It is decided only over a copy of the right shape.
+2. **Nothing added.** The copy holds no content the original did not have: the walk accounts for every byte of the copy, no more and no less.
+3. **Placement.** Every withheld area is marked where it was, with the type of what it held: each withheld segment's `[<type>]` stands at its position.
+
+```
+npx @nodatachat/protect@3 verify-disclosure org-pack.json --receipt <release_receipt_id> --manifest response.json
+npx @nodatachat/protect@3 verify-disclosure org-pack.json --receipt <id> --manifest manifest.json --view copy.txt
+```
+
+`response.json` is the retrieve response that carried `disclosure: { view, manifest }`; or give the manifest and the copy as two files.
+
+| Check | What it proves |
+|---|---|
+| The organisation's pack verifies | Every evidence-pack check, and that NoData's pinned keys signed it. |
+| Fidelity: every shown word is in the original, unchanged | The recomputed root is the manifest's: every shown byte is verbatim from the original that root names. |
+| Nothing added: no content the original did not have | Every byte of the copy is accounted for by the manifest. |
+| Placement: every withheld area is marked where it was, with its type | Each withheld segment's `[<type>]` stands at its position in the copy. |
+| The signed receipt names that root | `source_root` on the receipt equals the recomputed root. |
+| The signed receipt released this copy | `view_sha256` on the receipt equals the sha256 of the copy. |
+
+**Why salted.** A withheld identity number has few possible values; an unsalted hash of it is found by trying them all. Each salt comes from the seed and the segment's index, so a revealed segment's salt says nothing about any other segment.
+
+**A folder.** A folder release carries one manifest per file (`disclosures: [{ ref, view, manifest }]` in the response, `disclosures: [{ ref, source_root, view_sha256 }]` on the receipt). The checks are the same; the receipt's entry is found by the recomputed root. Pick a file of a saved folder response with `--ref doc:N`.
+
+**Who keeps the seed.** The receipt says it in one word, `seed_custody`, and never carries the seed: `organisation` (sealed to the organisation's own key and kept apart from the receipts; only the organisation's recovery words open it), `caller` (the caller kept its own seed), or `nobody` (no one can ever open a withheld span; the copy is still proven).
+
+**Opening one withheld span for an auditor.** Whoever keeps the seed, and holds the original, can open one withheld segment and nothing else. An opening is proven at the same level as the copy: which span, for whom, recorded by whom. Before the organisation's seed is handed out for an opening, the organisation's chain records a signed receipt (`surface: governance.grant`, `data.kind: redaction_span_opened`) with the root (the exact original, and so its version), the release it is for (`release_receipt_id`, and `view_sha256` of the copy that release delivered: every copy of one original shares its root, so an opening is bound to one delivery), the segment's index and kind, the role of the administrator who opened it, and the recipient as `recipient_sha256` (the sha256 of the recipient as written, trimmed, case-folded, inner spaces collapsed; a name never rides in a receipt). The opening names that receipt and the recipient:
+
+```json
+{ "scheme": "nodata.disclosure.opening/v1", "root": "<source_root>", "i": 2, "k": "span:id_number", "salt": "<salt_2>", "content": "<the span>",
+  "to": "<the recipient, as written>", "receipt_id": "<the opening's receipt>" }
+```
+
+The auditor recomputes `c_i` from the salt and the content and compares it with the manifest's commitment at index `i`, and finds the opening's receipt in the organisation's pack:
+
+```
+npx @nodatachat/protect@3 verify-disclosure org-pack.json --receipt <id> --manifest response.json --open opening.json
+```
+
+| Check | What it proves |
+|---|---|
+| The opened span is the one the copy withheld | The content is exactly what the copy withheld at that position, of that type, under that root. Only that span: every other withheld segment stays a commitment whose salt this opening does not give. |
+| The opening was recorded by the organisation, for this delivery and this recipient | The receipt the opening names is in the pack, is an opening receipt, and records this root, this release (the `--receipt` you check) and this copy, this index and kind, and this recipient. |
+
+Without a kept seed, the withheld segments can never be opened, by anyone.
+
+**What rests on no one, and what rests on a signer.** The three promises are mathematics over the copy and its manifest: the verifier, this package, runs offline and needs no NoData service, no key and no secret. That the root is the one of *this* release rests on a signature: NoData's (pinned in `NODATA-KEYS.json`) when NoData computed the copy, the holder's commitment counter-signed by NoData when the holder did. The seed that opens a withheld span is sealed to the organisation's own key: NoData stores it and cannot open it.
+
+**What this does not prove.** That the detector found every sensitive span, or that the policy choosing what to withhold was right. A redaction proof is not a detection proof: it proves what the copy is relative to the original, and says nothing about what the original should have hidden. The organisation, which holds the original and its seed, can always disclose more by another path; what the opening check proves is that a valid opening is one the organisation recorded.
+
 ## What this does not prove
 
 - **That the content was true or complete.** It proves what was sealed and carried, not that it was right.
