@@ -122,6 +122,13 @@ npx @nodatachat/protect@3 verify-released org-pack.json --receipt <release_recei
 It proves what was released through the door, not what a model absorbed by another path
 ([`FABRIC-RECEIPT-FORMAT.md`](FABRIC-RECEIPT-FORMAT.md) §4).
 
+### The chain key NoData signs with since 2026-12-18 is pinned (3.20.0)
+
+`NODATA-KEYS.json` lists `nd-chain-2026-12-18-81da` (Ed25519 + ML-DSA-87), the key production has signed receipts and
+epoch seals with since 2026-12-18 22:05:33 UTC. The key before it, `nd-chain-2026-12-04-f3b4`, stays listed, retired at
+2026-12-18 22:34:01 UTC, so everything it signed still verifies. With 3.19.0 or earlier, a receipt or pack signed after
+that time fails the signer check (its key is not pinned): verify with 3.20.0 or later.
+
 ### Three promises, each its own line; an opening tied to its receipt (3.19.0)
 
 `verify-disclosure` now reports the three promises of a signed redaction separately: **fidelity** (every shown word
